@@ -5,3 +5,4 @@ data/raw/
 # Bytecode compilado de Python — regenerable, nunca se versiona.
 __pycache__/
 *.pyc
+.venv/
