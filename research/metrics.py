@@ -28,10 +28,28 @@ propio — ver el wrapper de compatibilidad documentado ahí.
 sin cambios, como el gate que usa `bot.py` en vivo — es intencionalmente
 DISTINTO de `gate_check` (el de investigación, con el techo de frecuencia
 de `FRAMEWORK.md`) y esta consolidación no los unifica ni lo intenta.
+
+Diagnóstico estructurado de gates (T2 del laboratorio, 2026-10-02):
+`GATE_CRITERIA` es la ÚNICA definición de los 4 criterios del gate canónico
+(pf, max_dd, exp_r, freq, en ese orden fijo). `gate_check` se evalúa sobre
+esa tabla conservando su semántica observable (mismo orden, mismo
+cortocircuito, mismas excepciones, `None` -> `False`); `gate_diagnosis`
+evalúa los 4 criterios SIN cortocircuito para informar cuáles pasan y cuáles
+fallan. Es diagnóstico de `research.gate_check` únicamente — NO de
+`backtest.py::passes()`. Nada de esto cambia umbrales, el runner ni el
+esquema de `ExperimentResult`: el diagnóstico de una fila persistida se
+deriva de sus campos `pf`/`max_dd`/`exp_r`/`freq` ya existentes
+(`gate_diagnosis_from_result`).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Callable
+
 import pandas as pd
+
+if TYPE_CHECKING:
+    from .schema import ExperimentResult
 
 # --------------------------------------------------------------------------- #
 # Gates de FRAMEWORK.md — únicos umbrales oficiales del programa de           #
@@ -85,12 +103,173 @@ def gate_check(m: dict | None) -> bool:
     devolviendo `False` (no lanza) ante `m is None` — mismo contrato que
     antes, para no romper ningún llamador legacy que dependa de ese
     comportamiento con muestras insuficientes (`backtest.metrics()` devuelve
-    `None` si `n_trades<5`)."""
+    `None` si `n_trades<5`).
+
+    T2 (2026-10-02): evaluado sobre `GATE_CRITERIA` con `all(...)` sobre un
+    generador — misma semántica observable que la expresión `and` original:
+    mismo orden (pf, max_dd, exp_r, freq), cortocircuito en el primer
+    criterio que falla (una clave posterior ausente NO se consulta), mismas
+    excepciones (`KeyError` por clave ausente, `TypeError` por `None` en un
+    criterio alcanzado), mismo resultado `bool` nativo."""
     if m is None:
         return False
-    return bool(
-        m["pf"] >= PF_MIN
-        and m["max_dd"] >= MAX_DD_MIN
-        and m["exp_r"] > EXP_R_MIN
-        and FREQ_MIN_PER_MONTH <= m["freq"] <= FREQ_MAX_PER_MONTH
+    return all(c.predicate(m[c.metric_key]) for c in GATE_CRITERIA)
+
+
+# --------------------------------------------------------------------------- #
+# Criterios del gate canónico — fuente única (T2).                           #
+#                                                                              #
+# Cada predicado conserva el orden de operandos de la expresión original     #
+# (`valor >= UMBRAL`, `MIN <= valor <= MAX`) y lee las constantes del módulo #
+# en el momento de evaluar, igual que la expresión original. La regla        #
+# textual también se deriva de esas constantes al consultarla, de modo que   #
+# predicado y regla nunca pueden divergir.                                   #
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class GateCriterion:
+    """Un criterio del gate canónico. `predicate` recibe el valor de la
+    métrica `metric_key` y devuelve el resultado crudo de la comparación
+    (su veracidad decide PASS/FAIL); `rule` es su forma textual, derivada
+    de las constantes del módulo."""
+    name: str
+    metric_key: str
+    predicate: Callable[[Any], Any]
+    render_rule: Callable[[], str]
+
+    @property
+    def rule(self) -> str:
+        return self.render_rule()
+
+
+GATE_CRITERIA: tuple[GateCriterion, ...] = (
+    GateCriterion(
+        name="pf", metric_key="pf",
+        predicate=lambda v: v >= PF_MIN,
+        render_rule=lambda: f"pf >= {PF_MIN}",
+    ),
+    GateCriterion(
+        name="max_dd", metric_key="max_dd",
+        predicate=lambda v: v >= MAX_DD_MIN,
+        render_rule=lambda: f"max_dd >= {MAX_DD_MIN}",
+    ),
+    GateCriterion(
+        name="exp_r", metric_key="exp_r",
+        predicate=lambda v: v > EXP_R_MIN,
+        render_rule=lambda: f"exp_r > {EXP_R_MIN}",
+    ),
+    GateCriterion(
+        name="freq", metric_key="freq",
+        predicate=lambda v: FREQ_MIN_PER_MONTH <= v <= FREQ_MAX_PER_MONTH,
+        render_rule=lambda: f"{FREQ_MIN_PER_MONTH} <= freq <= {FREQ_MAX_PER_MONTH}",
+    ),
+)
+
+
+# --------------------------------------------------------------------------- #
+# Diagnóstico estructurado (T2).                                             #
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class GateCriterionResult:
+    """Resultado de UN criterio: el valor evaluado tal cual venía (sin
+    redondear), la regla aplicada y si pasó."""
+    name: str
+    value: Any
+    rule: str
+    passed: bool
+
+
+@dataclass(frozen=True)
+class GateDiagnosis:
+    """Diagnóstico completo del gate canónico para un `dict` de métricas.
+
+    `evaluable` es `False` solo cuando no hay métricas (`m is None`); en ese
+    caso `passed` es `False` y `criteria` está vacío — no se atribuye
+    ninguna causa adicional.
+
+    Relación con `gate_check(m)`, por casos:
+
+    - `m is None`: ambas funciones devuelven `False` (`gate_check(None)` y
+      `passed`), pero el diagnóstico es `evaluable=False`: no hay métricas
+      que evaluar, no es un FAIL atribuible a ningún criterio.
+    - `m` con las 4 métricas presentes, ninguna en `None` y todas con
+      valores comparables por sus predicados (que la comparación con el
+      umbral no lance y su resultado admita `bool()`): `evaluable=True` y
+      `passed` coincide con `gate_check(m)`.
+
+    Fuera de esos dos casos ambas funciones pueden divergir, porque
+    `gate_check` evalúa con cortocircuito y `gate_diagnosis` evalúa los 4
+    criterios: `gate_diagnosis` lanza siempre (`KeyError` por clave
+    ausente, con precedencia sobre `TypeError` por métrica en `None`, o la
+    excepción que produzca un valor incompatible con la comparación),
+    mientras que `gate_check` solo lanza si su cortocircuito alcanza el
+    criterio corrupto o incompatible y, si un criterio previo ya falló,
+    devuelve `False`.
+    """
+    evaluable: bool
+    passed: bool
+    criteria: tuple[GateCriterionResult, ...]
+
+    @property
+    def failed(self) -> tuple[str, ...]:
+        """Nombres de los criterios que fallaron, en el orden de `GATE_CRITERIA`."""
+        return tuple(c.name for c in self.criteria if not c.passed)
+
+    @property
+    def passing(self) -> tuple[str, ...]:
+        """Nombres de los criterios que pasaron, en el orden de `GATE_CRITERIA`."""
+        return tuple(c.name for c in self.criteria if c.passed)
+
+
+def gate_diagnosis(m: dict | None) -> GateDiagnosis:
+    """Evalúa los 4 criterios de `GATE_CRITERIA` SIN cortocircuito.
+
+    `m is None` -> no evaluable (`passed=False`, `criteria=()`). Datos
+    corruptos fallan de forma explícita antes de evaluar nada, nunca se
+    convierten en PASS/FAIL: clave ausente -> `KeyError`; métrica `None` ->
+    `TypeError` (los mismos tipos que lanzaría `gate_check`, pero nombrando
+    TODOS los criterios afectados, no solo el primero alcanzado)."""
+    if m is None:
+        return GateDiagnosis(evaluable=False, passed=False, criteria=())
+
+    missing = [c.metric_key for c in GATE_CRITERIA if c.metric_key not in m]
+    if missing:
+        raise KeyError(f"gate_diagnosis: faltan métricas requeridas por el gate canónico: {missing!r}")
+    none_valued = [c.metric_key for c in GATE_CRITERIA if m[c.metric_key] is None]
+    if none_valued:
+        raise TypeError(
+            f"gate_diagnosis: métricas en None, no evaluables por el gate canónico: {none_valued!r}"
+        )
+
+    criteria = tuple(
+        GateCriterionResult(
+            name=c.name, value=m[c.metric_key], rule=c.rule,
+            passed=bool(c.predicate(m[c.metric_key])),
+        )
+        for c in GATE_CRITERIA
     )
+    return GateDiagnosis(
+        evaluable=True, passed=all(c.passed for c in criteria), criteria=criteria,
+    )
+
+
+def gate_diagnosis_from_result(r: "ExperimentResult") -> GateDiagnosis:
+    """Diagnóstico de una fila `ExperimentResult` derivado de sus campos de
+    métrica (`pf`/`max_dd`/`exp_r`/`freq`) — NUNCA de `r.gate_pass`.
+
+    Los 4 en `None` es exactamente lo que produce
+    `ExperimentResult.from_metrics(metrics=None)`, así que equivale a
+    `gate_diagnosis(None)` (no evaluable). Una mezcla de `None` y valores
+    no corresponde a ningún resultado válido y se rechaza con `ValueError`.
+    Para resultados válidos: `gate_diagnosis_from_result(r).passed ==
+    r.gate_pass`."""
+    values = {c.metric_key: getattr(r, c.metric_key) for c in GATE_CRITERIA}
+    if all(v is None for v in values.values()):
+        return gate_diagnosis(None)
+    none_valued = [k for k, v in values.items() if v is None]
+    if none_valued:
+        raise ValueError(
+            f"gate_diagnosis_from_result: resultado inconsistente — métricas en None "
+            f"{none_valued!r} junto a métricas con valor; no corresponde a ningún "
+            f"ExperimentResult válido."
+        )
+    return gate_diagnosis(values)
